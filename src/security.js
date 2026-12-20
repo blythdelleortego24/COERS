@@ -1,9 +1,18 @@
 import {randomBytes,scrypt as scryptCallback,timingSafeEqual,createHash,createCipheriv,createDecipheriv} from 'node:crypto';
 import {promisify} from 'node:util';
+import bcrypt from 'bcryptjs';
 const scrypt=promisify(scryptCallback);
 export const digest=s=>createHash('sha256').update(s).digest('hex');
-export async function hashPassword(password){const salt=randomBytes(16).toString('hex');const key=await scrypt(password,salt,64);return `scrypt$${salt}$${key.toString('hex')}`;}
-export async function checkPassword(p,h){if(!h?.startsWith('scrypt$'))return false;const [,salt,hex]=h.split('$');const k=await scrypt(p,salt,64);const expected=Buffer.from(hex,'hex');return expected.length===k.length&&timingSafeEqual(expected,k);}
+export async function hashPassword(password){return `bcrypt$${await bcrypt.hash(password,12)}`;}
+export async function checkPassword(p,h){
+ if(h?.startsWith('bcrypt$'))return bcrypt.compare(p,h.slice(7));
+ if(!h?.startsWith('scrypt$'))return false;
+ const [,salt,hex]=h.split('$');
+ const k=await scrypt(p,salt,64);
+ const expected=Buffer.from(hex,'hex');
+ return expected.length===k.length&&timingSafeEqual(expected,k);
+}
+export function passwordHashNeedsUpgrade(h){return !h?.startsWith('bcrypt$');}
 export const token=()=>randomBytes(32).toString('hex');
 export function encrypt(bytes,key){const iv=randomBytes(12);const cipher=createCipheriv('aes-256-gcm',key,iv);const data=Buffer.concat([cipher.update(bytes),cipher.final()]);return Buffer.concat([iv,cipher.getAuthTag(),data]);}
 export function decrypt(bytes,key){const decipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));decipher.setAuthTag(bytes.subarray(12,28));return Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]);}

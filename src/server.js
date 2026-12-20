@@ -11,7 +11,7 @@ import {config} from './config.js';
 import {isAllowedOrigin} from './origin.js';
 import {pool,transaction,publicState} from './repository.js';
 import {action,modelFor,editable} from './service.js';
-import {token,digest,hashPassword,checkPassword,encrypt,decrypt,inspectFile,requireThat as ok,HttpError,email,password,text} from './security.js';
+import {token,digest,hashPassword,checkPassword,passwordHashNeedsUpgrade,encrypt,decrypt,inspectFile,requireThat as ok,HttpError,email,password,text} from './security.js';
 import {report,sendReport} from './reports.js';
 export const app=express();
 app.disable('x-powered-by');if(process.env.TRUST_PROXY==='1')app.set('trust proxy',1);
@@ -19,7 +19,7 @@ app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptS
 app.use(express.json({limit:'128kb'}));
 const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:4}});
 app.use('/api',rateLimit({windowMs:60000,limit:240,standardHeaders:'draft-8',legacyHeaders:false}));
-const authLimit=rateLimit({windowMs:15*60000,limit:30,standardHeaders:'draft-8',legacyHeaders:false});
+const authLimit=rateLimit({windowMs:15*60000,limit:10,standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many authentication attempts. Wait before trying again.'}});
 const passwordResetRequestLimit=rateLimit({windowMs:15*60000,limit:5,standardHeaders:'draft-8',legacyHeaders:false});
 const passwordResetCompleteLimit=rateLimit({windowMs:15*60000,limit:10,standardHeaders:'draft-8',legacyHeaders:false});
 export const mailTransport=config.mail.enabled?nodemailer.createTransport({host:config.mail.host,port:config.mail.port,secure:config.mail.secure,auth:config.mail.user?{user:config.mail.user,pass:config.mail.password}:undefined,requireTLS:!config.mail.secure,tls:{minVersion:'TLSv1.2'},connectionTimeout:10000,greetingTimeout:10000,socketTimeout:15000}):null;
@@ -50,7 +50,7 @@ app.post('/api/auth/register',authLimit,async(req,res)=>{
 app.post('/api/auth/login',authLimit,async(req,res)=>{
  ok(isAllowedOrigin(req.headers.origin,config.origin,config.production),403,'Request origin is not allowed.');const ident=text(req.body.ident||'',190).toLowerCase(),pw=typeof req.body.pw==='string'?req.body.pw:'';ok(pw.length<=128,400,'Password is too long.');ok(['student','admin'].includes(req.body.portal),400,'Invalid portal.');
  const [rows]=await pool.execute('SELECT u.* FROM users u LEFT JOIN learners l ON l.user_id=u.id WHERE u.email=? OR l.lrn=? LIMIT 1',[ident,ident]);const u=rows[0];const dummy='scrypt$00000000000000000000000000000000$'+'00'.repeat(64);const valid=await checkPassword(pw,u?.pw||dummy);ok(valid,401,'Invalid email/LRN or password.');ok(u.status==='active',403,'This account is disabled. Contact the school registrar.');ok(u.role===req.body.portal,403,u.role==='admin'?'This is a personnel account. Use the personnel sign-in page.':'This is a student account. Use the student sign-in page.');
- await transaction(async(db,c)=>{const current=db.users.find(x=>x.id===u.id);ok(current?.status==='active',401,'Account is unavailable.');current.last_login=new Date().toISOString();const m=modelFor(db,u.id);m.audit(db,'LOGIN','users',u.id,req.body.portal+' portal');if(req.sessionHash)await c.execute('DELETE FROM sessions WHERE token_hash=?',[req.sessionHash]);await newSession(c,res,u.id);});res.json({ok:true});});
+ await transaction(async(db,c)=>{const current=db.users.find(x=>x.id===u.id);ok(current?.status==='active',401,'Account is unavailable.');current.last_login=new Date().toISOString();if(passwordHashNeedsUpgrade(current.pw))current.pw=await hashPassword(pw);const m=modelFor(db,u.id);m.audit(db,'LOGIN','users',u.id,req.body.portal+' portal');if(req.sessionHash)await c.execute('DELETE FROM sessions WHERE token_hash=?',[req.sessionHash]);await newSession(c,res,u.id);});res.json({ok:true});});
 app.post('/api/auth/password-reset/request',passwordResetRequestLimit,async(req,res)=>{
  ok(isAllowedOrigin(req.headers.origin,config.origin,config.production),403,'Request origin is not allowed.');
  ok(mailTransport,503,'Password recovery is not configured. Please contact the school registrar.');
@@ -114,12 +114,20 @@ app.get('/verify/:token',async(req,res)=>{
  ok(/^[a-f0-9]{64}$/.test(req.params.token),404,'Section code not found.');const result=await transaction(db=>{const q=db.qr_codes.find(q=>q.token===req.params.token),e=q&&db.enrollments.find(e=>e.id===q.enrollment_id&&e.status==='ENROLLED'),s=e&&db.sections.find(s=>s.id===e.section_id);ok(s,404,'Section code is no longer available.');return {section:s.name,grade:db.grade_levels.find(g=>g.id===e.grade_level_id)?.name,adviser:s.adviser,room:s.room,year:db.school_years.find(y=>y.id===e.school_year_id)?.label};});
  const escape=v=>String(v||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));res.set('Cache-Control','no-store').type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>CAIS Section Assignment</title><style>body{font:18px system-ui;background:#f3f2f2;color:#201e1d;max-width:650px;margin:50px auto;padding:24px}h1{border-top:10px solid #ec3013;padding-top:24px}dt{font-size:12px;text-transform:uppercase;margin-top:24px}dd{margin:4px 0;font-size:22px}</style></head><body><h1>CAIS-OERS</h1><p>Section assignment</p><dl>${Object.entries(result).map(([k,v])=>`<dt>${escape(k)}</dt><dd>${escape(v)}</dd>`).join('')}</dl><p>This page displays section information only.</p><a href="/">School portal</a></body></html>`);});
 app.get('/health',async(req,res)=>{await pool.query('SELECT 1');res.json({status:'ok'});});
+app.get('/privacy',(req,res)=>{
+ res.set('Cache-Control','public, max-age=3600').type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>CAIS-OERS Privacy Notice</title><style>body{font:16px/1.55 Archivo,system-ui,sans-serif;background:#f3f2f2;color:#201e1d;max-width:760px;margin:40px auto;padding:24px}h1{border-top:8px solid #3f7d3b;padding-top:20px}footer{margin-top:32px;font-size:14px}</style></head><body><main><h1>CAIS-OERS Privacy Notice</h1><p>Capul Agro-Industrial School collects and processes learner, parent or guardian, and enrollment information for legitimate school enrollment, verification, DepEd reporting, section assignment, and official communication purposes under the Data Privacy Act of 2012 (Republic Act No. 10173).</p><h2>Information collected</h2><p>The system may collect identity details, birth and contact information, addresses, parent or guardian information, enrollment history, document uploads, status records, and audit records.</p><h2>Use and access</h2><p>Information is used only for authorized educational administration. Learner accounts cannot view another learner's records. Personnel access is role-controlled and logged. Documents are stored encrypted outside public web directories.</p><h2>Retention</h2><p>Records are retained according to applicable school and DepEd records schedules. Withdrawn or obsolete records are deleted or archived only through the authorized school registrar process.</p><h2>Rights and concerns</h2><p>Privacy requests, corrections, deletion concerns, and complaints should be directed to the school registrar or designated Data Protection Officer. Do not send sensitive documents by ordinary email.</p></main><footer><a href="/">Return to the school portal</a></footer></body></html>`);
+});
 app.use(express.static(publicDir,{index:false,dotfiles:'deny'}));
-app.get(['/','/student/{*path}','/admin/{*path}','/staff/{*path}'],(req,res)=>{res.set('Cache-Control','no-store').sendFile(path.join(publicDir,'app.html'));});
+app.get(['/','/student/{*path}','/admin/{*path}','/staff/{*path}','/privacy'],(req,res)=>{res.set('Cache-Control','no-store').sendFile(path.join(publicDir,'app.html'));});
 app.use((req,res)=>res.status(404).json({error:'Not found.'}));
 app.use((err,req,res,next)=>{if(res.headersSent)return next(err);const duplicate=err.code==='ER_DUP_ENTRY';const status=err.status|| (err instanceof multer.MulterError?400:duplicate?409:500);if(status>=500)console.error('Request failed:',err.code||err.name,err.message);res.status(status).json({error:status===500?'The request could not be completed. Please try again.':duplicate?'This record already exists.':err.message,fields:err.fields});});
 if(process.env.NODE_ENV!=='test'){
- try{await pool.query('SELECT id FROM write_lock WHERE id=1');}
- catch(error){console.error('CAIS-OERS cannot start: database connection or schema check failed:',error.code||error.name,error.message);await pool.end();throw error;}
- app.listen(config.port,'0.0.0.0',()=>console.log(`CAIS-OERS listening on port ${config.port}`));
+ try{
+  await pool.query('SELECT id FROM write_lock WHERE id=1');
+  app.listen(config.port,'0.0.0.0',()=>console.log(`CAIS-OERS listening on port ${config.port}`));
+ }catch(error){
+  console.error('CAIS-OERS cannot start: database connection or schema check failed:',error.code||error.name,error.message);
+  await pool.end();
+  process.exitCode=1;
+ }
 }

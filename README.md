@@ -56,6 +56,12 @@ The database account needs schema privileges for migration; a separate migration
 
 Do not expose `storage/` as a static web directory. Only Express should serve authorized decrypted document downloads. The app uses same-origin cookies and CSRF tokens; `APP_ORIGIN` must match the browser URL exactly, including development ports.
 
+## Database and private data
+
+`database/001_initial.sql` contains schema definitions only; it is applied by `npm run db:migrate`. The migration creates reference data, not student accounts or enrollment records. Demo records are handled separately by the guarded `scripts/sample-data.js` utility and must only be used with a disposable test/demo database. Never commit `.env`, database dumps, local SQLite/database files, backups, logs, or files from private upload/storage directories. `.env.example` contains blank credential and key fields; supply unique values locally or through the deployment platform's secret manager.
+
+The optional backup task writes authenticated encrypted backups under `BACKUP_DIR` (default `./backups`), a Git-ignored path. Use a separate, access-controlled backup destination for production, retain the database and document-encryption keys securely, and test restores only against a disposable database. Do not copy plaintext SQL dumps or learner documents into the repository.
+
 ## Docker option
 
 A Dockerfile and Compose file are included. Docker was unavailable for execution in this workspace; the Compose deployment has not been run here.
