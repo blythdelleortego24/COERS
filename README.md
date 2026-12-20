@@ -1,4 +1,4 @@
-# CAIS-OERS
+# coers
 
 Enrollment and registration for Capul Agro-Industrial School. This implementation preserves the supplied CAIS-OERS HTML design and implements the workflow in the supplied Chapters 1–3 document using Express and MySQL/MariaDB.
 
